@@ -3,159 +3,121 @@
   Host: Autodesk 3ds Max (MAXScript)
 
   Overview:
-    Provides a floating rollout with two sections for building and joining
-    tubular/pipe geometry from open edge loops:
-      1. Open Cylinder Creator: Converts selected geometry (primitives or
-         tilted/arbitrary meshes) into capless cylinders aligned to the
-         detected centerline axis, with optional XForm bake and side syncing.
-      2. Closest Loop Bridger: Attaches multiple selected geometry nodes into a
-         single Editable_Poly, tracks pre-attach loop ownership and centers, and
-         iteratively bridges the closest cross-object open edge loops along a
-         circular-arc pipe elbow sweep with single-step undo support.
-
-  Key Behavior & Guardrails:
-    - Degree-based trigonometry: MAXScript sin/cos operate in degrees.
-    - Self-bridge prevention: Pre-attach loop centers and owner indices are
-      captured before polyOp.attach; post-attach loops are matched spatially and
-      only pairs with distinct owners (postOwners[i] != postOwners[j]) are
-      eligible, and each owner pair key is bridged at most once per run.
-    - Gap filtering: Pairs beyond Max Loop Gap (explicit or auto-scaled from
-      loop radii) are skipped so distant/far-end loops are not joined.
-    - Undo stack: Both button actions wrap their edits in `undo ... on`.
+    Provides a floating rollout with two sections for creating open-ended
+    cylinders from selected geometry and bridging closest open edge loops
+    across multiple pieces with a twist-free circular pipe arc:
+      1. Open Cylinder Creator: Creates capless cylinders aligned to each
+         selected geometry node's principal or local/primitive axis, with
+         optional XForm reset / Editable_Poly conversion and side syncing.
+      2. Closest Loop Bridger: Attaches selected geometry nodes into a single
+         Editable_Poly, tracks pre-attach loop centers and source object IDs,
+         and iteratively bridges closest cross-object open loops along a
+         twist-free circular pipe arc with parallel-transported frames,
+         automatic gap limit, safe welding, and single-step undo.
 ==============================================================================*/
 
 (
-	-- Close any existing instance of the dialog so running the script never duplicates windows
 	try (destroyDialog openCylCombinedRollout) catch ()
 
-	/*----------------------------------------------------------------------------
-	  Returns true if `obj` is a valid scene node whose baseObject is a Cylinder
-	  primitive.
-	----------------------------------------------------------------------------*/
+	-- Safely normalizes a vector `v`; returns `fallback` when length <= `eps`
+	fn oclbSafeNorm v fallback eps:1e-8 =
+	(
+		local ln = length v
+		if ln <= eps then return fallback
+		v / ln
+	)
+
+	-- Checks whether a scene node is a valid primitive Cylinder
 	fn isCylinderPrim obj =
 	(
-		-- Check non-undefined, valid scene node, and Cylinder primitive baseObject class
 		obj != undefined and isValidNode obj and (classOf obj.baseObject == Cylinder)
 	)
 
-	/*----------------------------------------------------------------------------
-	  Converts `polyObj` to Editable_Poly and deletes end-cap faces whose normals
-	  align closely with local +Z or -Z (|dot(fnorm, [0,0,1])| > 0.999), removing
-	  isolated vertices left behind.
-	----------------------------------------------------------------------------*/
+	-- Converts node to Editable_Poly and deletes cap faces whose normals align with local Z
 	fn removeCylinderCaps polyObj =
 	(
-		-- Convert source object to Editable_Poly so polyOp face/vertex methods work
 		convertTo polyObj Editable_Poly
-		-- Accumulator array for top and bottom cap face indices
 		local capFaces = #()
-		-- Total face count on the converted Editable_Poly
 		local numFaces = polyOp.getNumFaces polyObj
 
-		-- Inspect every face normal to find flat caps perpendicular to local Z
 		for f = 1 to numFaces do
 		(
-			-- Fetch unit face normal vector for face `f`
 			local fnorm = polyOp.getFaceNormal polyObj f
-			-- Test alignment with +Z or -Z using dot product magnitude near 1.0
 			if abs(dot fnorm [0, 0, 1]) > 0.999 then
 			(
-				-- Mark face `f` as a cap face to remove
 				append capFaces f
 			)
 		)
 
-		-- Delete collected cap faces and clean up orphaned/isolated vertices
 		if capFaces.count > 0 then
 		(
 			polyOp.deleteFaces polyObj capFaces delIsoVerts:true
 		)
-		-- Return true to signal completion
 		true
 	)
 
-	/*----------------------------------------------------------------------------
-	  Analyzes `obj` in world space and returns:
-	    #(centerPos, zAxis, xAxis, yAxis, height, radius)
-	  When `usePrincipalAxis` is true (and vCount >= 3), estimates the primary
-	  axis via power iteration on the vertex covariance matrix; otherwise uses
-	  the node's local Z / primitive dimensions.
-	----------------------------------------------------------------------------*/
+	-- Analyzes geometry in world space and returns #(centerPos, zAxis, xAxis, yAxis, height, radius)
 	fn analyzeCenterline obj usePrincipalAxis =
 	(
-		-- Snapshot evaluated world-space mesh of `obj` (including modifiers)
 		local tempMesh = snapshotAsMesh obj
-		-- Total vertex count in the snapshot mesh
 		local vCount = tempMesh.numverts
-		-- Default center position from node bounding box center
 		local centerPos = obj.center
-		-- Default centerline Z axis from row 3 of the node transform matrix
-		local zAxis = normalize obj.transform.row3
+		local zAxis = oclbSafeNorm obj.transform.row3 [0, 0, 1]
 
-		-- Use primitive Cylinder height and local Z axis when principal-axis detection is off
 		if isCylinderPrim obj and not usePrincipalAxis then
 		(
-			-- Normalize local Z axis in world space
-			zAxis = normalize obj.transform.row3
-			-- Compute midpoint along local height in world space
+			zAxis = oclbSafeNorm obj.transform.row3 [0, 0, 1]
 			centerPos = ([0, 0, obj.baseObject.height * 0.5]) * obj.transform
 		)
-		-- Estimate dominant axis via PCA / power iteration for tilted or arbitrary meshes
 		else if vCount >= 3 and usePrincipalAxis then
 		(
-			-- Compute centroid (mean vertex position) of the mesh
+			-- Compute vertex centroid
 			local meanPt = [0, 0, 0]
 			for v = 1 to vCount do meanPt += (getVert tempMesh v)
 			meanPt /= vCount
 
-			-- Accumulate covariance matrix components (XX, YY, ZZ, XY, XZ, YZ)
+			-- Accumulate covariance entries around centroid
 			local xx = 0.0; local yy = 0.0; local zz = 0.0
 			local xy = 0.0; local xz = 0.0; local yz = 0.0
 			for v = 1 to vCount do
 			(
-				-- Vertex position relative to the mesh centroid
 				local d = (getVert tempMesh v) - meanPt
 				xx += d.x * d.x; yy += d.y * d.y; zz += d.z * d.z
 				xy += d.x * d.y; xz += d.x * d.z; yz += d.y * d.z
 			)
 
-			-- Start power iteration with a non-degenerate initial unit vector
-			local vec = normalize [0.37, 0.58, 0.72]
-			-- Run 35 power iterations to converge onto the dominant eigenvector
-			for i = 1 to 35 do
+			-- Power iteration to estimate principal axis (largest variance direction)
+			local covScale = amax 1e-12 ((abs xx) + (abs yy) + (abs zz))
+			local vec = oclbSafeNorm [0.37, 0.58, 0.72] [0, 0, 1] eps:1e-9
+			for i = 1 to 40 do
 			(
-				local nx = xx * vec.x + xy * vec.y + xz * vec.z
-				local ny = xy * vec.x + yy * vec.y + yz * vec.z
-				local nz = xz * vec.x + yz * vec.y + zz * vec.z
-				local lenNext = sqrt (nx*nx + ny*ny + nz*nz)
-				if lenNext > 1e-6 then vec = [nx, ny, nz] / lenNext
+				local nx = (xx * vec.x + xy * vec.y + xz * vec.z) / covScale
+				local ny = (xy * vec.x + yy * vec.y + yz * vec.z) / covScale
+				local nz = (xz * vec.x + yz * vec.y + zz * vec.z) / covScale
+				local cand = [nx, ny, nz]
+				if length cand > 1e-9 then vec = oclbSafeNorm cand vec eps:1e-9
 			)
 
-			-- Adopt the solved principal vector as centerline Z and centroid as centerPos
 			if length vec > 1e-6 then
 			(
-				zAxis = normalize vec
+				zAxis = oclbSafeNorm vec zAxis eps:1e-9
 				centerPos = meanPt
 			)
 		)
 
-		-- Pick an auxiliary reference vector not nearly parallel to `zAxis`
+		-- Build right-handed orthonormal frame around zAxis
 		local refVec = if abs(dot zAxis [0, 0, 1]) < 0.92 then [0, 0, 1] else [1, 0, 0]
-		-- Build orthonormal X and Y axes perpendicular to `zAxis`
-		local xAxis = normalize (cross refVec zAxis)
-		local yAxis = normalize (cross zAxis xAxis)
+		local xAxis = oclbSafeNorm (cross refVec zAxis) [1, 0, 0] eps:1e-9
+		local yAxis = oclbSafeNorm (cross zAxis xAxis) [0, 1, 0] eps:1e-9
 
-		-- Fallback height and radius values
-		local hgt = 20.0
-		local rad = 10.0
+		local hgt = 0.02
+		local rad = 0.01
 
-		-- Compute scaled primitive dimensions when using raw Cylinder parameters
 		if isCylinderPrim obj and not usePrincipalAxis then
 		(
-			hgt = amax 0.001 (abs (obj.baseObject.height * obj.scale.z))
-			rad = amax 0.001 (abs (obj.baseObject.radius * 0.5 * (abs obj.scale.x + abs obj.scale.y)))
+			hgt = amax 1e-5 (abs (obj.baseObject.height * obj.scale.z))
+			rad = amax 1e-5 (abs (obj.baseObject.radius * 0.5 * (abs obj.scale.x + abs obj.scale.y)))
 		)
-		-- Project all vertices onto (xAxis, yAxis, zAxis) to measure span and max radius
 		else if vCount > 0 then
 		(
 			local minZ = 1e30; local maxZ = -1e30
@@ -163,49 +125,35 @@
 
 			for v = 1 to vCount do
 			(
-				-- Offset vertex relative to detected centerline origin
 				local rel = (getVert tempMesh v) - centerPos
-				-- Axial projection along centerline
 				local pz = dot rel zAxis
-				-- Radial coordinates in the plane perpendicular to `zAxis`
 				local px = dot rel xAxis
 				local py = dot rel yAxis
 
-				-- Track min and max axial bounds
 				if pz < minZ then minZ = pz
 				if pz > maxZ then maxZ = pz
 
-				-- Track maximum squared radial distance from centerline
 				local rSq = px * px + py * py
 				if rSq > maxRadialSq then maxRadialSq = rSq
 			)
 
-			-- Clamp height and radius above zero to avoid degenerate primitives
-			hgt = amax 0.001 (maxZ - minZ)
-			rad = amax 0.001 (sqrt maxRadialSq)
+			hgt = amax 1e-5 (maxZ - minZ)
+			rad = amax 1e-5 (sqrt maxRadialSq)
 		)
 
-		-- Free temporary mesh memory before returning results
 		delete tempMesh
 		#(centerPos, zAxis, xAxis, yAxis, hgt, rad)
 	)
 
-	/*----------------------------------------------------------------------------
-	  Finds all open boundary edges on `polyObj` and groups connected boundary
-	  edges into closed edge loops (arrays of edge indices with >= 3 edges).
-	----------------------------------------------------------------------------*/
+	-- Extracts connected open edge loops (each with >= 3 edges) from an Editable_Poly
 	fn getOpenEdgeLoops polyObj =
 	(
-		-- Collected array of edge-index arrays (one entry per closed boundary loop)
 		local loops = #()
 		if not isValidNode polyObj then return loops
 
-		-- BitArray of all open (single-face boundary) edges on `polyObj`
 		local openEdgeBits = polyOp.getOpenEdges polyObj
-		-- Working list of unvisited open edge indices
 		local remaining = openEdgeBits as array
 
-		-- Flood-fill connected open edges until every open edge is assigned to a loop
 		while remaining.count > 0 do
 		(
 			local loopEdges = #()
@@ -214,12 +162,10 @@
 
 			while stack.count > 0 do
 			(
-				-- Pop next edge from DFS stack
 				local e = stack[stack.count]
 				deleteItem stack stack.count
 				append loopEdges e
 
-				-- Find neighboring open edges sharing either endpoint vertex of edge `e`
 				local eVerts = polyOp.getEdgeVerts polyObj e
 				local adjA = polyOp.getEdgesUsingVert polyObj eVerts[1]
 				local adjB = polyOp.getEdgesUsingVert polyObj eVerts[2]
@@ -236,7 +182,6 @@
 				)
 			)
 
-			-- Keep loops with at least 3 edges to filter out stray noise edges
 			if loopEdges.count >= 3 then
 			(
 				append loops loopEdges
@@ -246,74 +191,55 @@
 		loops
 	)
 
-	/*----------------------------------------------------------------------------
-	  Returns the average world-space position of all vertices belonging to
-	  `edgeArr` on `polyObj`.
-	----------------------------------------------------------------------------*/
+	-- Returns average world-space position of all vertices on an edge loop
 	fn getLoopCenter polyObj edgeArr =
 	(
 		if not isValidNode polyObj or edgeArr.count == 0 then return [0, 0, 0]
-		-- Convert loop edges to unique vertex indices
 		local vBits = polyOp.getVertsUsingEdge polyObj (edgeArr as bitArray)
 		local vArr = vBits as array
 		if vArr.count == 0 then return [0, 0, 0]
-		-- Sum vertex positions and divide by count for centroid
 		local sumPt = [0, 0, 0]
 		for v in vArr do sumPt += (polyOp.getVert polyObj v)
 		sumPt / vArr.count
 	)
 
-	/*----------------------------------------------------------------------------
-	  Returns the maximum distance (clamped to >= 1.0) from `centerPt` to any
-	  vertex in `edgeArr` on `polyObj`.
-	----------------------------------------------------------------------------*/
+	-- Returns maximum vertex distance from `centerPt` on an edge loop
 	fn getLoopRadius polyObj edgeArr centerPt =
 	(
-		if not isValidNode polyObj or edgeArr.count == 0 then return 10.0
+		if not isValidNode polyObj or edgeArr.count == 0 then return 1e-4
 		local vBits = polyOp.getVertsUsingEdge polyObj (edgeArr as bitArray)
 		local vArr = vBits as array
-		if vArr.count == 0 then return 10.0
-		-- Measure largest radial distance from loop centroid to loop vertices
+		if vArr.count == 0 then return 1e-4
 		local maxD = 0.0
 		for v in vArr do
 		(
 			local d = distance (polyOp.getVert polyObj v) centerPt
 			if d > maxD then maxD = d
 		)
-		amax 1.0 maxD
+		amax 1e-6 maxD
 	)
 
-	/*----------------------------------------------------------------------------
-	  Estimates a unit vector pointing outward/away from adjacent faces for a
-	  boundary loop `edgeArr` whose centroid is `centerPt`.
-	----------------------------------------------------------------------------*/
-	fn getLoopOutwardDir polyObj edgeArr centerPt =
+	-- Estimates unit vector pointing outward along the open end of the pipe loop
+	fn getLoopOutwardDir polyObj edgeArr centerPt loopRad:1.0 =
 	(
-		-- Collect faces touching any edge in `edgeArr`
 		local fBits = polyOp.getFacesUsingEdge polyObj (edgeArr as bitArray)
 		local fArr = fBits as array
 		if fArr.count == 0 then return [0, 0, 1]
 
-		-- Compute average face center of the adjacent ring
 		local fSum = [0, 0, 0]
 		for f in fArr do fSum += (polyOp.getFaceCenter polyObj f)
 		local fCenter = fSum / fArr.count
-		-- Vector from adjacent faces toward the boundary loop centroid points outward
 		local away = centerPt - fCenter
-		if length away < 1e-5 then return [0, 0, 1]
-		normalize away
+		local eps = amax 1e-9 (loopRad * 1e-5)
+		oclbSafeNorm away [0, 0, 1] eps:eps
 	)
 
-	/*----------------------------------------------------------------------------
-	  Walks connected edges in `edgeArr` and returns an ordered array of vertex
-	  indices forming the boundary ring.
-	----------------------------------------------------------------------------*/
+	-- Orders vertices sequentially around a closed edge loop
 	fn getOrderedLoopVerts polyObj edgeArr =
 	(
 		local ordered = #()
 		if not isValidNode polyObj or edgeArr.count == 0 then return ordered
 
-		-- Copy edges into a mutable queue/pool and seed with the first edge's vertices
 		local unused = for e in edgeArr collect e
 		local firstEV = polyOp.getEdgeVerts polyObj unused[1]
 		deleteItem unused 1
@@ -322,7 +248,6 @@
 		append ordered firstEV[2]
 		local progressed = true
 
-		-- Chain adjacent edges end-to-end around the loop
 		while unused.count > 0 and progressed do
 		(
 			progressed = false
@@ -348,7 +273,6 @@
 			)
 		)
 
-		-- Remove duplicate closing vertex if the last vertex matches the first
 		if ordered.count > 1 and ordered[ordered.count] == ordered[1] then
 		(
 			deleteItem ordered ordered.count
@@ -357,16 +281,13 @@
 		ordered
 	)
 
-	/*----------------------------------------------------------------------------
-	  Resamples `orderedVerts` to `targetCount` vertex indices around the loop.
-	----------------------------------------------------------------------------*/
+	-- Resamples an ordered vertex loop to `targetCount` vertices
 	fn sampleOrderedLoopVerts polyObj orderedVerts targetCount =
 	(
 		local m = orderedVerts.count
 		local outVerts = #()
 		if not isValidNode polyObj or m == 0 or targetCount < 3 then return outVerts
 
-		-- Map `i` in [0..targetCount-1] evenly around `m` ordered loop vertices
 		for i = 0 to (targetCount - 1) do
 		(
 			local fIdx = ((i as float) * (m as float)) / (targetCount as float)
@@ -376,112 +297,151 @@
 		outVerts
 	)
 
-	/*----------------------------------------------------------------------------
-	  Constructs the local orthonormal frame for a pipe elbow between `pStart`
-	  and `pEnd`:
-	    - chordDir: unit vector along pEnd - pStart
-	    - chordLen: distance between pStart and pEnd
-	    - radialDir: unit bend/arc direction in the plane perpendicular to
-	      `chordDir`, aligned with (outA + outB) and rolled by `bendDirDeg`
-	  Returns #(chordDir, chordLen, radialDir).
-	----------------------------------------------------------------------------*/
-	fn buildPipeBendBasis pStart pEnd outA outB bendDirDeg =
+	-- Rotates vector `v` around unit axis `ax` by `angleDeg` (degrees) using Rodrigues' formula
+	fn rotateAroundAxis v ax angleDeg =
 	(
-		-- Chord vector and length between the two loop sample points
-		local spanVec = pEnd - pStart
+		local c = cos angleDeg
+		local s = sin angleDeg
+		(v * c) + ((cross ax v) * s) + (ax * ((dot ax v) * (1.0 - c)))
+	)
+
+	-- Parallel-transports unit or general vector `v` from `tFrom` to `tTo`
+	fn parallelTransport v tFrom tTo =
+	(
+		local rotAxis = cross tFrom tTo
+		local axLen = length rotAxis
+		if axLen <= 1e-8 then
+		(
+			if (dot tFrom tTo) < -0.9999 then return (-v)
+			return v
+		)
+		local ax = rotAxis / axLen
+		local ang = acos (amax -1.0 (amin 1.0 (dot tFrom tTo)))
+		rotateAroundAxis v ax ang
+	)
+
+	-- Evaluates a circular-arc pipe centerline point and unit tangent at t in [0, 1]
+	-- from cA to cB, bowing outward toward the outer side of the bend.
+	-- Returns #(centerPt, tangentDir)
+	fn evalCircularArcPoint cA cB t bendDeg bendDirDeg outA outB scaleRef:1.0 =
+	(
+		local spanVec = cB - cA
 		local chordLen = length spanVec
-		local chordDir = if chordLen > 1e-5 then (spanVec / chordLen) else [1, 0, 0]
+		local eps = amax 1e-9 (scaleRef * 1e-5)
 
-		-- Combine outward loop normals to define the natural elbow bend plane
-		local bendPlane = outA + outB
-		if length bendPlane < 1e-4 then bendPlane = outA
-		-- Project `bendPlane` perpendicular to `chordDir`
-		local perp = bendPlane - (chordDir * (dot bendPlane chordDir))
-
-		-- Fallback to a non-collinear axis if `bendPlane` is parallel to `chordDir`
-		if length perp < 1e-4 then
+		if chordLen <= eps then
 		(
-			local refVec = if abs(dot chordDir [0, 0, 1]) < 0.92 then [0, 0, 1] else [1, 0, 0]
-			perp = cross refVec chordDir
+			return #((cA + (spanVec * t)), (oclbSafeNorm outA [0, 1, 0] eps:1e-9))
 		)
 
-		-- Orthonormal basis in the plane perpendicular to `chordDir`
-		local orthoA = normalize perp
-		local orthoB = normalize (cross chordDir orthoA)
-		-- Rotate radial arc direction by `bendDirDeg` (in degrees) around `chordDir`
-		local radialDir = normalize ((orthoA * (cos bendDirDeg)) + (orthoB * (sin bendDirDeg)))
+		local chordDir = oclbSafeNorm spanVec [1, 0, 0] eps:eps
 
-		#(chordDir, chordLen, radialDir)
-	)
-
-	/*----------------------------------------------------------------------------
-	  Evaluates a point at normalized parameter `t` in [0, 1] along a circular
-	  arc of total angle `bendDeg` (in degrees, clamped to [-175, 175]) whose
-	  endpoints sit at `pStart` and `pEnd`, curving in `radialDir`.
-	  Arc radius: R = (chordLen / 2) / sin(bendDeg / 2).
-	----------------------------------------------------------------------------*/
-	fn evalPipeElbowPoint pStart pEnd t bendDeg bendDirDeg outA outB =
-	(
-		local basis = buildPipeBendBasis pStart pEnd outA outB bendDirDeg
-		local chordDir = basis[1]
-		local chordLen = basis[2]
-		local radialDir = basis[3]
-
-		-- Return straight linear interpolation if chord is tiny or bend angle is ~0
-		if chordLen < 1e-5 or abs bendDeg <= 0.01 then
+		-- Compute perpendicular hint in the plane of the two pipe outward directions
+		local dirRef = outA + outB
+		if length dirRef <= eps then dirRef = outA
+		local perp = dirRef - (chordDir * (dot dirRef chordDir))
+		if length perp <= eps then
 		(
-			return (pStart + ((pEnd - pStart) * t))
+			local candZ = [0, 0, 1] - (chordDir * chordDir.z)
+			local candX = [1, 0, 0] - (chordDir * chordDir.x)
+			perp = if (length candZ) >= (length candX) then candZ else candX
 		)
 
-		-- Clamp total sweep angle to avoid near-180 deg division-by-zero singularity
-		local clampedDeg = amax -175.0 (amin 175.0 bendDeg)
-		local halfAngle = clampedDeg * 0.5
-		local sinHalf = sin halfAngle
-		if abs sinHalf < 1e-4 then
+		local baseNormal = oclbSafeNorm perp [0, 1, 0] eps:1e-9
+		local sideDir = oclbSafeNorm (cross chordDir baseNormal) [0, 0, 1] eps:1e-9
+
+		-- Orient baseNormal toward the outer side of the bend (away from inside corner)
+		local outerHint = (outA + outB) - (chordDir * (dot (outA + outB) chordDir))
+		if length outerHint > eps and (dot baseNormal outerHint) < 0.0 then
 		(
-			return (pStart + ((pEnd - pStart) * t))
+			baseNormal = -baseNormal
+			sideDir = -sideDir
 		)
 
-		-- Compute circular arc radius and local angle offset at normalized step `t`
+		-- In-plane bow direction where the circular arc curves, rolled by bendDirDeg
+		local arcOutDir = oclbSafeNorm ((baseNormal * (cos bendDirDeg)) + (sideDir * (sin bendDirDeg))) baseNormal eps:1e-9
+
+		if abs bendDeg <= 0.01 then
+		(
+			return #((cA + (spanVec * t)), chordDir)
+		)
+
+		-- Circular arc from cA (theta = -halfSweep) to cB (theta = +halfSweep)
+		local sweepDeg = amax -160.0 (amin 160.0 bendDeg)
+		local halfSweep = sweepDeg * 0.5
+		local sinHalf = sin halfSweep
+		if abs sinHalf <= 1e-4 then
+		(
+			return #((cA + (spanVec * t)), chordDir)
+		)
+
+		local cosHalf = cos halfSweep
 		local arcRadius = (chordLen * 0.5) / sinHalf
-		local cosHalf = cos halfAngle
-		local subAngle = clampedDeg * (t - 0.5)
+		local theta = sweepDeg * (t - 0.5)
 
-		-- Offsets along `chordDir` (uOffset) and `radialDir` (vOffset) from `pStart`
-		local uOffset = (chordLen * 0.5) + (arcRadius * (sin subAngle))
-		local vOffset = arcRadius * ((cos subAngle) - cosHalf)
+		local uVal = (chordLen * 0.5) + (arcRadius * (sin theta))
+		local vVal = arcRadius * ((cos theta) - cosHalf)
+		local pt = cA + (chordDir * uVal) + (arcOutDir * vVal)
 
-		pStart + (chordDir * uOffset) + (radialDir * vOffset)
+		-- Analytical tangent along the circular arc
+		local dUdTh = arcRadius * (cos theta)
+		local dVdTh = -arcRadius * (sin theta)
+		local rawTan = (chordDir * dUdTh) + (arcOutDir * dVdTh)
+		if sweepDeg < 0.0 then rawTan = -rawTan
+		local tanDir = oclbSafeNorm rawTan chordDir eps:1e-9
+
+		#(pt, tanDir)
 	)
 
-	/*----------------------------------------------------------------------------
-	  Bridges two open edge loops (`loopA` and `loopB`) on `polyObj` using
-	  `segs` intermediate segments and circular-arc pipe bending (`bendDeg`,
-	  `bendDirDeg`). Reverses and cyclically shifts `loopB` to minimize winding
-	  mismatch and vertex travel distance, creates quads/tris, and optionally
-	  welds newly created bridge vertices within `weldThresh`.
-	----------------------------------------------------------------------------*/
-	fn bridgeLoopPair polyObj loopA loopB segs bendDeg:0.0 bendDirDeg:0.0 weldThresh:0.001 =
+	-- Builds an initial orthonormal cross-section frame (uAxis, vAxis) perpendicular to `tangentDir`
+	fn initSectionFrame tangentDir =
+	(
+		local ax = oclbSafeNorm tangentDir [0, 1, 0] eps:1e-9
+		local refVec = if abs(dot ax [0, 0, 1]) < 0.92 then [0, 0, 1] else [1, 0, 0]
+		local uAx = oclbSafeNorm (cross refVec ax) [1, 0, 0] eps:1e-9
+		local vAx = oclbSafeNorm (cross ax uAx) [0, 0, 1] eps:1e-9
+		#(uAx, vAx)
+	)
+
+	-- Bridges two open edge loops along a twist-free circular pipe arc with safe welding
+	fn bridgeLoopPair polyObj loopA loopB segs bendDeg:90.0 bendDirDeg:0.0 weldThresh:0.001 =
 	(
 		if not isValidNode polyObj then return false
-		-- Extract ordered boundary vertex rings for both loops
 		local rawA = getOrderedLoopVerts polyObj loopA
 		local rawB = getOrderedLoopVerts polyObj loopB
 		if rawA.count < 3 or rawB.count < 3 then return false
 
-		-- Match vertex count `n` by resampling the shorter/longer loop as needed
 		local n = amax rawA.count rawB.count
 		local ringA = sampleOrderedLoopVerts polyObj rawA n
 		local ringB = sampleOrderedLoopVerts polyObj rawB n
 		if ringA.count != n or ringB.count != n then return false
 
-		-- Compute loop centers and outward directions for pipe-elbow basis alignment
 		local cA = getLoopCenter polyObj loopA
 		local cB = getLoopCenter polyObj loopB
-		local outA = getLoopOutwardDir polyObj loopA cA
-		local outB = getLoopOutwardDir polyObj loopB cB
+		local radA = getLoopRadius polyObj loopA cA
+		local radB = getLoopRadius polyObj loopB cB
+		local outA = getLoopOutwardDir polyObj loopA cA loopRad:radA
+		local outB = getLoopOutwardDir polyObj loopB cB loopRad:radB
 
-		-- Check whether `ringA` and `ringB` travel in the same angular direction
+		-- Compute minimum ring edge length to cap weld threshold safely
+		local minEdgeLen = 1e30
+		for k = 1 to n do
+		(
+			local kNext = (mod k n) + 1
+			local ea = distance (polyOp.getVert polyObj ringA[k]) (polyOp.getVert polyObj ringA[kNext])
+			local eb = distance (polyOp.getVert polyObj ringB[k]) (polyOp.getVert polyObj ringB[kNext])
+			if ea > 1e-9 and ea < minEdgeLen then minEdgeLen = ea
+			if eb > 1e-9 and eb < minEdgeLen then minEdgeLen = eb
+		)
+		if minEdgeLen > 1e20 then
+		(
+			minEdgeLen = amax 1e-6 ((amin radA radB) * 0.25)
+		)
+
+		local centerDist = distance cA cB
+		local scaleRef = amax 1e-6 (amin radA (amin radB centerDist))
+
+		-- Flip loop B winding if opposite to loop A
 		local dirDot = 0.0
 		for k = 1 to n do
 		(
@@ -491,7 +451,6 @@
 			dirDot += dot vA vB
 		)
 
-		-- Reverse `ringB` (keeping index 1 anchored) if winding opposes `ringA`
 		if dirDot < 0.0 then
 		(
 			local revB = #(ringB[1])
@@ -499,7 +458,7 @@
 			ringB = revB
 		)
 
-		-- Find cyclic shift of `ringB` that minimizes total distance to `ringA` (avoids twist)
+		-- Find cyclic vertex shift on ringB that minimizes total paired vertex distance
 		local bestShift = 0
 		local bestDist = 1e30
 		for shift = 0 to (n - 1) do
@@ -517,7 +476,6 @@
 			)
 		)
 
-		-- Build vertex-aligned copy of `ringB`
 		local alignedB = #()
 		for k = 1 to n do
 		(
@@ -525,21 +483,75 @@
 			append alignedB ringB[idxB]
 		)
 
-		-- Generate intermediate vertex rings along the curved pipe elbow path
+		-- Initialize orthonormal frame at start of arc and parallel-transport it to end of arc
+		local startInfo = evalCircularArcPoint cA cB 0.0 bendDeg bendDirDeg outA outB scaleRef:scaleRef
+		local prevTan = startInfo[2]
+		local initFrame = initSectionFrame prevTan
+		local uCur = initFrame[1]
+		local vCur = initFrame[2]
+
+		-- Measure start ring coordinates in initial frame (uCur, vCur)
+		local locUA = #(); local locVA = #()
+		for k = 1 to n do
+		(
+			local ra = (polyOp.getVert polyObj ringA[k]) - cA
+			append locUA (dot ra uCur)
+			append locVA (dot ra vCur)
+		)
+
+		-- Transport frame to t = 1.0 to measure end ring coordinates in matching frame
 		local steps = amax 1 segs
+		local uEnd = uCur
+		local vEnd = vCur
+		local tPrev = prevTan
+		for s = 1 to steps do
+		(
+			local tEndStep = (s as float) / (steps as float)
+			local infoEndStep = evalCircularArcPoint cA cB tEndStep bendDeg bendDirDeg outA outB scaleRef:scaleRef
+			local tanStep = infoEndStep[2]
+			uEnd = oclbSafeNorm (parallelTransport uEnd tPrev tanStep) uEnd eps:1e-9
+			vEnd = oclbSafeNorm (cross tanStep uEnd) vEnd eps:1e-9
+			uEnd = oclbSafeNorm (cross vEnd tanStep) uEnd eps:1e-9
+			tPrev = tanStep
+		)
+
+		local locUB = #(); local locVB = #()
+		for k = 1 to n do
+		(
+			local rb = (polyOp.getVert polyObj alignedB[k]) - cB
+			append locUB (dot rb uEnd)
+			append locVB (dot rb vEnd)
+		)
+
+		-- Sweep rings along arc using incremental parallel transport (zero twist)
+		uCur = initFrame[1]
+		vCur = initFrame[2]
+		prevTan = startInfo[2]
+
 		local rings = #(ringA)
 		local newBridgeVerts = #{}
 
 		for s = 1 to (steps - 1) do
 		(
 			local t = (s as float) / (steps as float)
+			local arcInfo = evalCircularArcPoint cA cB t bendDeg bendDirDeg outA outB scaleRef:scaleRef
+			local cPt = arcInfo[1]
+			local curTan = arcInfo[2]
+
+			uCur = oclbSafeNorm (parallelTransport uCur prevTan curTan) uCur eps:1e-9
+			vCur = oclbSafeNorm (cross curTan uCur) vCur eps:1e-9
+			uCur = oclbSafeNorm (cross vCur curTan) uCur eps:1e-9
+			prevTan = curTan
+
+			local w = t * t * (3.0 - 2.0 * t)
 			local midRing = #()
 			for k = 1 to n do
 			(
-				local pA = polyOp.getVert polyObj ringA[k]
-				local pB = polyOp.getVert polyObj alignedB[k]
-				local bentPt = evalPipeElbowPoint pA pB t bendDeg bendDirDeg outA outB
-				local nv = polyOp.createVert polyObj bentPt
+				local lu = (locUA[k] * (1.0 - w)) + (locUB[k] * w)
+				local lv = (locVA[k] * (1.0 - w)) + (locVB[k] * w)
+				local ringPt = cPt + (uCur * lu) + (vCur * lv)
+
+				local nv = polyOp.createVert polyObj ringPt
 				if classOf nv == Integer then
 				(
 					append midRing nv
@@ -550,7 +562,7 @@
 		)
 		append rings alignedB
 
-		-- Create quad polygons connecting consecutive rings around all `n` segments
+		-- Build quad strips between consecutive rings
 		local addedFaces = #()
 		for r = 1 to steps do
 		(
@@ -566,30 +578,24 @@
 				)
 				catch
 				(
-					-- Fallback to triangle if a degenerate quad is rejected
 					try (fIdx = polyOp.createPolygon polyObj #(r0[k], r0[kNext], r1[kNext])) catch ()
 				)
 				if classOf fIdx == Integer then append addedFaces fIdx
 			)
 		)
 
-		-- Weld only newly created bridge vertices with a tight threshold to prevent mesh spikes
-		if weldThresh > 0.0 and not newBridgeVerts.isEmpty then
+		-- Weld new bridge vertices safely without collapsing small rings
+		local safeWeld = amin weldThresh (minEdgeLen * 0.25)
+		if safeWeld > 0.0 and not newBridgeVerts.isEmpty then
 		(
-			try (polyOp.weldVertsByThreshold polyObj newBridgeVerts weldThresh) catch ()
+			try (polyOp.weldVertsByThreshold polyObj newBridgeVerts safeWeld) catch ()
 		)
 
-		-- Refresh mesh/viewport cache on `polyObj`
 		update polyObj
 		addedFaces.count > 0
 	)
 
-	/*----------------------------------------------------------------------------
-	  Re-queries open boundary loops on `polyObj` after attaching and matches
-	  each loop center to the nearest pre-attach loop center to recover its
-	  source object owner ID.
-	  Returns #(postLoops, postOwners, postCenters, postRadii).
-	----------------------------------------------------------------------------*/
+	-- Classifies remaining open edge loops after attach by nearest pre-attach loop owner
 	fn classifyPostAttachLoops polyObj preLoopCenters preLoopOwners =
 	(
 		local postLoops = getOpenEdgeLoops polyObj
@@ -604,7 +610,6 @@
 			local nearestOwner = 0
 			local bestMatchDist = 1e30
 
-			-- Match post-attach loop center against pre-attach centers to assign owner ID
 			for m = 1 to preLoopCenters.count do
 			(
 				local md = distance cPos preLoopCenters[m]
@@ -623,22 +628,15 @@
 		#(postLoops, postOwners, postCenters, postRadii)
 	)
 
-	/*----------------------------------------------------------------------------
-	  Returns a canonical string key ("minOwner-maxOwner") for a pair of
-	  source object indices so each object pair is bridged at most once.
-	----------------------------------------------------------------------------*/
+	-- Builds canonical undirected pair key for two owner IDs
 	fn makeOwnerPairKey ownerA ownerB =
 	(
 		if ownerA < ownerB then ((ownerA as string) + "-" + (ownerB as string))
 		else ((ownerB as string) + "-" + (ownerA as string))
 	)
 
-	/*----------------------------------------------------------------------------
-	  Main floating rollout UI and event handlers.
-	----------------------------------------------------------------------------*/
-	rollout openCylCombinedRollout "Open Cylinder & Loop Bridger" width:260 height:385
+	rollout openCylCombinedRollout "Open Cylinder & Loop Bridger" width:260 height:350
 	(
-		-- Section 1: Generates capless cylinders aligned to selected geometry
 		group "1. Open Cylinder Creator"
 		(
 			spinner spnSides "Sides (Radial):" range:[3, 500, 24] type:#integer fieldWidth:60
@@ -648,18 +646,16 @@
 			button btnCreate "Create Open Cylinders" width:215 height:30
 		)
 
-		-- Section 2: Attaches selected pieces and bridges closest cross-object open loops
 		group "2. Closest Loop Bridger"
 		(
-			spinner spnBridgeSegs "Bridge Segments:" range:[1, 64, 14] type:#integer fieldWidth:60
-			spinner spnBendAngle "Bend Angle (deg):" range:[-175.0, 175.0, 90.0] scale:1.0 fieldWidth:60
+			spinner spnBridgeSegs "Bridge Segments:" range:[1, 64, 20] type:#integer fieldWidth:60
+			spinner spnBendAngle "Bend Angle (deg):" range:[-160.0, 160.0, 90.0] scale:1.0 fieldWidth:60
 			spinner spnBendDir "Bend Direction (deg):" range:[-180.0, 180.0, 0.0] scale:1.0 fieldWidth:60
-			spinner spnMaxGap "Max Loop Gap (0=Auto):" range:[0.0, 100000.0, 0.0] scale:1.0 fieldWidth:60
 			spinner spnWeldThresh "Weld Threshold:" range:[0.0, 1.0, 0.001] scale:0.001 fieldWidth:60
 			button btnBridge "Attach & Bridge Closest Loops" width:215 height:30
 		)
 
-		-- Syncs `spnSides` from the first selected Cylinder primitive when enabled
+		-- Syncs radial side count from first selected Cylinder primitive when enabled
 		fn syncFromSelection =
 		(
 			if selection.count >= 1 and chkSyncSource.checked then
@@ -672,14 +668,11 @@
 			)
 		)
 
-		-- Sync radial sides when the dialog opens or when "Match Source Sides" is toggled on
 		on openCylCombinedRollout open do syncFromSelection()
 		on chkSyncSource changed state do if state then syncFromSelection()
 
-		-- Batch-creates capless cylinders aligned to each selected geometry node
 		on btnCreate pressed do
 		(
-			-- Snapshot selection array so changing selection later does not affect iteration
 			local selSnapshot = for o in selection as array where isValidNode o and (superClassOf o == GeometryClass) collect o
 			if selSnapshot.count == 0 then
 			(
@@ -687,7 +680,6 @@
 				return undefined
 			)
 
-			-- Record the entire batch creation as a single undo step
 			undo "Batch Create Open Cylinders" on
 			(
 				local createdCyls = #()
@@ -698,7 +690,6 @@
 					if not isValidNode src then continue
 					try
 					(
-						-- Measure centerline position, orientation basis, height, and radius
 						local data = analyzeCenterline src chkPrincipalAxis.checked
 						local centerPos = data[1]
 						local zAxis = data[2]
@@ -707,11 +698,9 @@
 						local hgt = data[5]
 						local rad = data[6]
 
-						-- Convert basis axes to quaternion rotation for the new Cylinder node
 						local rotMat = matrix3 xAxis yAxis zAxis [0, 0, 0]
 						local targetQuat = inverse (rotMat as quat)
 
-						-- Create a Cylinder primitive with matching radius, height, and radial sides
 						local openCyl = Cylinder \
 							radius: rad \
 							height: hgt \
@@ -720,12 +709,10 @@
 							capsegs: 1 \
 							name: (uniqueName (src.name + "_OpenCyl"))
 
-						-- Remove top/bottom cap faces and align to source centerline
 						removeCylinderCaps openCyl
 						openCyl.rotation = targetQuat
 						openCyl.pos = centerPos - (zAxis * (hgt * 0.5))
 
-						-- Optionally bake transforms and convert to Editable_Poly
 						if chkBakeXForm.checked then
 						(
 							ResetXForm openCyl
@@ -740,13 +727,11 @@
 					)
 				)
 
-				-- Notify user if any selected geometry could not be processed
 				if skippedNames.count > 0 then
 				(
 					messageBox ("Skipped unsupported objects: " + (skippedNames as string)) title:"Open Cylinder Creator"
 				)
 
-				-- Select all newly created valid open cylinders and refresh viewports
 				if createdCyls.count > 0 then
 				(
 					local validFinal = for o in createdCyls where isValidNode o collect o
@@ -756,11 +741,8 @@
 			)
 		)
 
-		-- Attaches >= 2 selected geometry nodes and iteratively bridges closest
-		-- cross-object open loops within Max Loop Gap without repeating pairs
 		on btnBridge pressed do
 		(
-			-- Collect all valid selected geometry nodes
 			local selObjs = for o in selection where isValidNode o and (superClassOf o == GeometryClass) collect o
 			if selObjs.count < 2 then
 			(
@@ -768,13 +750,12 @@
 				return undefined
 			)
 
-			-- Record attach + multi-bridge pass as a single undo step
 			undo "Batch Attach & Bridge Loops" on
 			(
-				-- Capture loop centers and owning object indices before `polyOp.attach` reindexes edges
 				local preLoopCenters = #()
 				local preLoopOwners = #()
 
+				-- Record pre-attach open loop centers and source object ownership
 				for objIdx = 1 to selObjs.count do
 				(
 					local o = selObjs[objIdx]
@@ -787,7 +768,7 @@
 					)
 				)
 
-				-- Attach all remaining selected objects into the first selected object
+				-- Attach all selected geometry nodes into targetPoly
 				local targetPoly = selObjs[1]
 				for i = 2 to selObjs.count do
 				(
@@ -800,13 +781,11 @@
 
 				if isValidNode targetPoly then
 				(
-					-- Track already-bridged owner pairs and total bridges created
 					local bridgedPairs = #()
 					local totalBridged = 0
 					local maxPasses = selObjs.count * 4
 					local passCount = 0
 
-					-- Iteratively bridge the closest remaining cross-object loop pair
 					while passCount < maxPasses do
 					(
 						passCount += 1
@@ -821,25 +800,32 @@
 						local bestA = 0
 						local bestB = 0
 						local minDist = 1e30
+						local fallbackA = 0
+						local fallbackB = 0
+						local fallbackMinDist = 1e30
 
-						-- Evaluate all pairs of open loops from different source objects
 						for i = 1 to (postLoops.count - 1) do
 						(
 							if postOwners[i] > 0 then
 							(
 								for j = (i + 1) to postLoops.count do
 								(
-									-- Enforce distinct source owners so an object never bridges to itself
 									if postOwners[j] > 0 and postOwners[i] != postOwners[j] then
 									(
 										local pairKey = makeOwnerPairKey postOwners[i] postOwners[j]
-										-- Skip pairs already bridged in an earlier pass
 										if findItem bridgedPairs pairKey == 0 then
 										(
 											local d = distance postCenters[i] postCenters[j]
-											-- Use user Max Loop Gap or auto-compute threshold from loop radii
-											local allowedGap = if spnMaxGap.value > 0.0 then spnMaxGap.value else (amax 200.0 ((postRadii[i] + postRadii[j]) * 3.5))
-											if d <= allowedGap and d < minDist then
+											if d < fallbackMinDist then
+											(
+												fallbackMinDist = d
+												fallbackA = i
+												fallbackB = j
+											)
+
+											-- Automatic gap limit scaled to both loops' radii
+											local autoGap = amax 1e-2 ((postRadii[i] + postRadii[j]) * 12.0)
+											if d <= autoGap and d < minDist then
 											(
 												minDist = d
 												bestA = i
@@ -851,10 +837,14 @@
 							)
 						)
 
-						-- Stop when no eligible loop pair remains
+						if bestA == 0 or bestB == 0 then
+						(
+							bestA = fallbackA
+							bestB = fallbackB
+						)
+
 						if bestA == 0 or bestB == 0 then exit
 
-						-- Bridge the winning pair with pipe-elbow bending
 						local okBridge = bridgeLoopPair targetPoly postLoops[bestA] postLoops[bestB] spnBridgeSegs.value bendDeg:spnBendAngle.value bendDirDeg:spnBendDir.value weldThresh:spnWeldThresh.value
 						if not okBridge then exit
 
@@ -864,10 +854,9 @@
 
 					if totalBridged == 0 then
 					(
-						messageBox "No nearby cross-object open edge loop pairs found within the gap limit." title:"Closest Loop Bridger"
+						messageBox "Could not bridge any cross-object open edge loop pairs." title:"Closest Loop Bridger"
 					)
 
-					-- Keep resulting combined mesh selected and redraw viewports
 					if isValidNode targetPoly then select targetPoly
 					redrawViews()
 				)
@@ -875,6 +864,5 @@
 		)
 	)
 
-	-- Display the floating rollout dialog
 	createDialog openCylCombinedRollout
 )
