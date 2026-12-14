@@ -1,9 +1,16 @@
 (
 	/*
-	 * getCenterlineAxisAndPivot obj
-	 *   Computes world-space end-loop / end-cap centers (`pStart`, `pEnd`),
-	 *   centerline unit axis `finalAxis`, and centerline midpoint `midPt` for `obj`.
-	 *   Returns #(midPt, finalAxis, pStart, pEnd) or `undefined` if invalid.
+	 * Function: getCenterlineAxisAndPivot
+	 * Parameters:
+	 *   obj - Scene node (Cylinder, Editable_Poly, Editable_Mesh, or convertible geometry).
+	 * Purpose:
+	 *   Computes the world-space centerline midpoint, unit axis vector, and end-loop /
+	 *   end-cap centers for `obj`. For primitive `Cylinder` nodes, it uses local Z height
+	 *   endpoints transformed into world space. For mesh/poly objects, it snapshots world
+	 *   vertices, prefers open border vertices on `Editable_Poly` when available, runs
+	 *   40 power iterations on the 3x3 covariance matrix to find the principal axis,
+	 *   averages opposite end slices, and returns #(midPt, finalAxis, pStart, pEnd) or
+	 *   `undefined` if the geometry is invalid or degenerate.
 	 */
 	fn getCenterlineAxisAndPivot obj =
 	(
@@ -118,8 +125,12 @@
 	)
 
 	/*
-	 * getLocalZInWorld obj
-	 *   Returns the object's current local Z axis direction in world space.
+	 * Function: getLocalZInWorld
+	 * Parameters:
+	 *   obj - Scene node whose node transform rotation is queried.
+	 * Purpose:
+	 *   Extracts the normalized world-space direction of `obj`'s current local Z axis
+	 *   (`row3` of its rotation matrix).
 	 */
 	fn getLocalZInWorld obj =
 	(
@@ -127,10 +138,15 @@
 	)
 
 	/*
-	 * alignPivotToCenterline obj centerPivot:true
-	 *   Aligns `obj`'s pivot local Z axis with the detected centerline and
-	 *   optionally centers `obj.pivot` on the centerline midpoint without moving
-	 *   the mesh geometry.
+	 * Function: alignPivotToCenterline
+	 * Parameters:
+	 *   obj         - Scene node whose pivot is aligned.
+	 *   centerPivot - Boolean keyword (default `true`); when `true`, moves `obj.pivot`
+	 *                 to the centerline midpoint `midPt`, otherwise keeps `obj.pivot`.
+	 * Purpose:
+	 *   Reorients `obj`'s pivot so its local Z axis matches the detected centerline
+	 *   while projecting existing local X onto the perpendicular plane, and updates
+	 *   `objectOffsetRot` and `objectOffsetPos` so underlying mesh geometry stays put.
 	 */
 	fn alignPivotToCenterline obj centerPivot:true =
 	(
@@ -167,9 +183,15 @@
 	)
 
 	/*
-	 * getDeltaRotBetweenAxes fromAxis toAxis
-	 *   Compares `fromAxis` against `toAxis` in world space and returns the
-	 *   shortest-arc quaternion that rotates `fromAxis` onto `toAxis`.
+	 * Function: getDeltaRotBetweenAxes
+	 * Parameters:
+	 *   fromAxis - Starting Point3 axis vector in world space.
+	 *   toAxis   - Target Point3 axis vector in world space.
+	 * Purpose:
+	 *   Compares normalized `fromAxis` and `toAxis` via dot and cross products and
+	 *   returns a `quat` representing the shortest rotation from `fromAxis` to
+	 *   `toAxis` (including identity when nearly aligned and a 180-degree rotation
+	 *   around an orthogonal axis when opposite).
 	 */
 	fn getDeltaRotBetweenAxes fromAxis toAxis =
 	(
@@ -191,8 +213,13 @@
 	)
 
 	/*
-	 * rotateObjInWorldAroundPivot obj deltaQuat
-	 *   Rotates `obj` around `obj.pivot` in world coordinates by `deltaQuat`.
+	 * Function: rotateObjInWorldAroundPivot
+	 * Parameters:
+	 *   obj       - Scene node to rotate.
+	 *   deltaQuat - Quaternion rotation to apply in world coordinates.
+	 * Purpose:
+	 *   Rotates `obj` around `obj.pivot` in world coordinates by `deltaQuat` with
+	 *   keyframe recording disabled (`animate off`).
 	 */
 	fn rotateObjInWorldAroundPivot obj deltaQuat =
 	(
@@ -205,10 +232,14 @@
 	)
 
 	/*
-	 * straightenObjectToWorldZ obj centerPivot:true
-	 *   Aligns the pivot to `obj`'s centerline, compares local Z against world
-	 *   [0, 0, 1], rotates the object around its pivot to world +Z, and re-aligns
-	 *   the pivot cleanly along world +Z.
+	 * Function: straightenObjectToWorldZ
+	 * Parameters:
+	 *   obj         - Scene node to straighten.
+	 *   centerPivot - Boolean keyword (default `true`) forwarded to pivot alignment.
+	 * Purpose:
+	 *   Aligns `obj`'s pivot to its centerline, computes the rotation delta between
+	 *   its local Z axis and world `[0, 0, 1]`, rotates the object around its pivot
+	 *   onto world +Z, and re-aligns the pivot cleanly along world +Z.
 	 */
 	fn straightenObjectToWorldZ obj centerPivot:true =
 	(
@@ -225,6 +256,14 @@
 		alignPivotToCenterline obj centerPivot:centerPivot
 	)
 
+	/*
+	 * Rollout: rlPivotCenterline ("Pivot & Straighten")
+	 * Purpose:
+	 *   Provides a compact UI with a "Center Pivot on Axis" checkbox, "Align Pivot
+	 *   to Centerline" button, "Straighten to World Z" button, and status label to
+	 *   run centerline pivot alignment and world-Z straightening across selected
+	 *   objects inside single undo steps.
+	 */
 	rollout rlPivotCenterline "Pivot & Straighten" width:246 height:145
 	(
 		checkbox chkCenterPivot "Center Pivot on Axis" checked:true
@@ -233,8 +272,11 @@
 		label lblStatus "Select object(s) and click an action."
 
 		/*
-		 * on btnAlign pressed
-		 *   Aligns selected objects' pivots to their detected centerlines.
+		 * Handler: btnAlign.pressed
+		 * Purpose:
+		 *   Iterates over selected objects, calls `alignPivotToCenterline` for each
+		 *   under a single `"Align Pivot to Centerline"` undo block, updates `lblStatus`,
+		 *   and redraws the viewports.
 		 */
 		on btnAlign pressed do
 		(
@@ -262,9 +304,11 @@
 		)
 
 		/*
-		 * on btnStraighten pressed
-		 *   Compares local Z to world Z and straightens selected objects along
-		 *   world +Z around their pivot.
+		 * Handler: btnStraighten.pressed
+		 * Purpose:
+		 *   Iterates over selected objects, calls `straightenObjectToWorldZ` for each
+		 *   under a single `"Straighten to World Z"` undo block, updates `lblStatus`,
+		 *   and redraws the viewports.
 		 */
 		on btnStraighten pressed do
 		(
