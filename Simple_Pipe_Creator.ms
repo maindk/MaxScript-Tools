@@ -16,6 +16,12 @@
 	-- and locates the two end-loop / end-cap center points along each cylinder.
 	-- =========================================================================
 
+	/*
+	 * getWorldVerts obj
+	 *   Snapshots `obj` to a temporary TriMesh in world coordinates, copies all
+	 *   vertex positions into an array, deletes the temporary mesh, and returns
+	 *   the array of Point3 world positions.
+	 */
 	fn getWorldVerts obj =
 	(
 		local tm = snapshotAsMesh obj
@@ -26,13 +32,24 @@
 		verts
 	)
 
+	/*
+	 * computeCentroid pts
+	 *   Computes the arithmetic average (centroid) of an array of Point3 positions.
+	 *   Returns [0, 0, 0] if `pts` is empty.
+	 */
 	fn computeCentroid pts =
 	(
+		if pts.count == 0 then return [0, 0, 0]
 		local sum = [0, 0, 0]
 		for p in pts do sum += p
 		sum / (pts.count as float)
 	)
 
+	/*
+	 * getPrincipalAxis pts center
+	 *   Builds the 3x3 covariance matrix of `pts` relative to `center` and runs
+	 *   40 power-iteration steps to estimate the dominant unit axis vector.
+	 */
 	fn getPrincipalAxis pts center =
 	(
 		local cxx = 0.0, cxy = 0.0, cxz = 0.0
@@ -66,6 +83,14 @@
 		v
 	)
 
+	/*
+	 * getEndLoopCenters obj
+	 *   Finds the two end-cap / open-edge loop center points for a cylinder or
+	 *   cylindrical mesh. Uses local Z height endpoints for primitive `Cylinder`
+	 *   nodes, or open border vertices (when >= 4) / world vertices projected along
+	 *   a rough axis into opposite end slices for editable meshes. Returns #(centerA, centerB)
+	 *   or `undefined` if degenerate.
+	 */
 	fn getEndLoopCenters obj =
 	(
 		if (classOf obj == Cylinder) then
@@ -138,6 +163,11 @@
 		#(centerA, centerB)
 	)
 
+	/*
+	 * makeAxisAlignedMatrix center axisVec
+	 *   Constructs a world-space `matrix3` positioned at `center` whose local Z
+	 *   axis aligns with `normalize axisVec`, with orthonormal X and Y axes.
+	 */
 	fn makeAxisAlignedMatrix center axisVec =
 	(
 		local zDir = normalize axisVec
@@ -148,6 +178,12 @@
 		matrix3 xDir yDir zDir center
 	)
 
+	/*
+	 * getCylinderEdgeLoopEnds obj
+	 *   Returns the two cylinder end points #(p1, p2) in world space: exact local
+	 *   Z endpoints for `Cylinder` objects, or projected min/max end centroids
+	 *   along the principal axis for mesh/poly objects.
+	 */
 	fn getCylinderEdgeLoopEnds obj =
 	(
 		if (classOf obj == Cylinder) then
@@ -214,6 +250,12 @@
 	-- applies angleOffset, and configures renderable spline properties.
 	-- =========================================================================
 
+	/*
+	 * getPipeRenderingProps obj
+	 *   Extracts #(thickness, sidesCount, baseAngleDeg) from `obj` (either a
+	 *   primitive `Cylinder` or a mesh/poly cylinder) so a renderable spline can
+	 *   match its diameter, facet count, and twist angle.
+	 */
 	fn getPipeRenderingProps obj =
 	(
 		if (classOf obj == Cylinder) then
@@ -321,6 +363,12 @@
 		#(thick, sCount, angDeg)
 	)
 
+	/*
+	 * applyPipeRenderingToCurve sp sourceObj angleOffset:0.0
+	 *   Enables viewport/renderer spline mesh generation on `sp` using
+	 *   thickness, sides, and angle derived from `sourceObj` plus `angleOffset`,
+	 *   then calls `updateShape sp`. Returns `true` on success or `false` if invalid.
+	 */
 	fn applyPipeRenderingToCurve sp sourceObj angleOffset:0.0 =
 	(
 		if not (isValidNode sp) or not (isValidNode sourceObj) then return false
@@ -348,6 +396,12 @@
 	-- STEP 4: OPEN-ENDED POLY CONVERSION & LINE GEOMETRY
 	-- =========================================================================
 
+	/*
+	 * openEditablePolyEnds polyObj ptStart ptEnd
+	 *   Deletes faces on an `Editable_Poly` whose face centers lie within a
+	 *   tolerance of `ptStart` or `ptEnd` (removing end caps and isolating unused
+	 *   vertices) so both ends remain hollow/open.
+	 */
 	fn openEditablePolyEnds polyObj ptStart ptEnd =
 	(
 		if not (isValidNode polyObj) or (classOf polyObj != Editable_Poly) then return false
@@ -373,6 +427,12 @@
 		true
 	)
 
+	/*
+	 * closestPointsBetweenLines p1 p2 q1 q2
+	 *   Computes the closest points on infinite line (p1 -> p2) and line
+	 *   (q1 -> q2). Returns #(pt1, pt2, isParallel, t, s) where `pt1` is on
+	 *   line 1 at parameter `t` and `pt2` is on line 2 at parameter `s`.
+	 */
 	fn closestPointsBetweenLines p1 p2 q1 q2 =
 	(
 		local d1 = p2 - p1
@@ -422,6 +482,11 @@
 		#(pt1, pt2, isParallel, t, s)
 	)
 
+	/*
+	 * createLineSpline pts spName
+	 *   Creates a two-knot straight line `SplineShape` named `spName` through
+	 *   `pts[1]` and `pts[2]` and returns the spline node.
+	 */
 	fn createLineSpline pts spName =
 	(
 		local sp = splineShape name:spName
@@ -435,6 +500,14 @@
 	-- =========================================================================
 	-- STEP 5: CURVE KNOT GENERATION
 	-- =========================================================================
+
+	/*
+	 * populateCurveKnots sp endA axisDirA interPt endB axisDirB
+	 *   pull:0.35 bendReach:0.28 curveLength:1.0 filletRad:0.0 filletLoops:3
+	 *   Rebuilds spline 1 on `sp` with bezier knots connecting `endA` and `endB`
+	 *   through a midpoint pulled toward `interPt` (with optional multi-knot
+	 *   quadratic fillet rounding). Returns #(sp, adjEndA, adjEndB).
+	 */
 	fn populateCurveKnots sp endA axisDirA interPt endB axisDirB pull:0.35 bendReach:0.28 curveLength:1.0 filletRad:0.0 filletLoops:3 =
 	(
 		while (numSplines sp) > 0 do deleteSpline sp 1
@@ -529,6 +602,12 @@
 		button btnSeparate "Separate Objects" width:230 height:28
 		label lblMsg "Select object(s) and click Create."
 
+		/*
+		 * makeOpenCyl rad hgt sides xform
+		 *   Builds an open-ended (uncapped) cylinder `Editable_Poly` with `sides`
+		 *   radial segments, radius `rad`, and height `hgt` centered at the
+		 *   origin, then applies world transform `xform`.
+		 */
 		fn makeOpenCyl rad hgt sides xform =
 		(
 			local n = amax 3 (sides as integer)
@@ -572,6 +651,13 @@
 			m
 		)
 
+		/*
+		 * matchObject obj sides mult
+		 *   Derives `obj`'s centerline axis and endpoints from `getEndLoopCenters`,
+		 *   computes centerline length and mean radial distance perpendicular to
+		 *   the axis scaled by `mult`, and creates a matching open cylinder via
+		 *   `makeOpenCyl`. Returns `undefined` if `obj` cannot be matched.
+		 */
 		fn matchObject obj sides mult =
 		(
 			if not isValidNode obj or not (canConvertTo obj TriMeshGeometry) do return undefined
@@ -613,6 +699,12 @@
 			makeOpenCyl rad hgt sides xf
 		)
 
+		/*
+		 * separateMeshElements obj
+		 *   Converts `obj` to an `Editable_Poly` if needed, finds each connected
+		 *   face element via `polyOp.getElementsUsingFace`, detaches extra
+		 *   elements into separate named nodes, and returns all resulting nodes.
+		 */
 		fn separateMeshElements obj =
 		(
 			if not isValidNode obj or not (canConvertTo obj PolyMeshGeometry) do return #()
@@ -655,6 +747,12 @@
 			created
 		)
 
+		/*
+		 * on btnCreate pressed
+		 *   Creates matched open cylinders for all currently selected objects,
+		 *   optionally deletes originals when `chkKeep` is unchecked, and selects
+		 *   the newly created cylinders inside a single undo block.
+		 */
 		on btnCreate pressed do
 		(
 			local sel = selection as array
@@ -682,6 +780,11 @@
 			redrawViews()
 		)
 
+		/*
+		 * on btnSeparate pressed
+		 *   Separates disconnected polygon elements across all selected objects
+		 *   into individual `Editable_Poly` nodes and selects them.
+		 */
 		on btnSeparate pressed do
 		(
 			local sel = selection as array
@@ -748,6 +851,14 @@
 			button btnWeld "Weld Curve & Cylinders" width:224 height:28
 		)
 
+		/*
+		 * buildCurve
+		 *   Reads two selected objects (or reuses `lastObjA` and `lastObjB`),
+		 *   finds their end-loop centerlines and closest line intersection point,
+		 *   creates optional extension/bridge helper splines, generates and updates
+		 *   `activeCurve` with pipe rendering properties, optionally converts to
+		 *   an open-ended `Editable_Poly`, and cleans up helpers if requested.
+		 */
 		fn buildCurve =
 		(
 			local objA = undefined
@@ -843,6 +954,12 @@
 			true
 		)
 
+		/*
+		 * weldCurveToCylinders
+		 *   Converts `activeCurve`, `lastObjA`, and `lastObjB` to `Editable_Poly`,
+		 *   attaches both cylinder nodes onto `activeCurve`, and welds boundary
+		 *   vertices within `spnWeldThresh.value`.
+		 */
 		fn weldCurveToCylinders =
 		(
 			if not (isValidNode activeCurve) or not (isValidNode lastObjA) or not (isValidNode lastObjB) then
