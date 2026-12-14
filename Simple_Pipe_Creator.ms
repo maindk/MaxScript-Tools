@@ -1,7 +1,7 @@
 (
 	-- =========================================================================
-	-- STEP 1: CLEANUP EXISTING DIALOGS
-	-- Closes any previously open instances before rebuilding.
+	-- STEP 1: CLEANUP EXISTING DIALOGS & CALLBACKS
+	-- Closes any previously open instances and removes stale selection callbacks.
 	-- =========================================================================
 	global mainDialogUI
 	global cylCurveDialog
@@ -9,6 +9,7 @@
 	try (destroyDialog mainDialogUI) catch()
 	try (destroyDialog cylCurveDialog) catch()
 	try (destroyDialog rlOpenCylAutoMatch) catch()
+	try (callbacks.removeScripts id:#cylCurveLiveSelectionCB) catch()
 
 	-- =========================================================================
 	-- STEP 2: MESH & AXIS ANALYSIS HELPERS
@@ -593,7 +594,7 @@
 	-- =========================================================================
 	-- STEP 6: OPEN CYLINDER AUTO MATCH ROLLOUT
 	-- =========================================================================
-	rollout rlOpenCylAutoMatch "Open Cyl Match" width:260 height:205
+	rollout rlOpenCylAutoMatch "Open Cyl Match" width:260 height:260
 	(
 		spinner spnSides "Sides:" range:[3,128,24] type:#integer scale:4
 		spinner spnScale "Scale:" range:[0.1,5.0,1.0] type:#float scale:0.05
@@ -601,6 +602,69 @@
 		button btnCreate "Create Open Cylinders" width:230 height:32
 		button btnSeparate "Separate Objects" width:230 height:28
 		label lblMsg "Select object(s) and click Create."
+		group "Cylinder Diameter & Facet Info"
+		(
+			label lblCylInfo "Select two objects to inspect diameter & facets." height:48
+		)
+
+		/*
+		 * inspectSingleCylinderSummary obj labelPrefix
+		 *   Returns a compact readout of `obj`'s detected radial side count and
+		 *   outer diameter (`Dia`) in scene units.
+		 */
+		fn inspectSingleCylinderSummary obj labelPrefix =
+		(
+			if not (isValidNode obj) or not (canConvertTo obj TriMeshGeometry) then
+			(
+				return (labelPrefix + ": invalid mesh")
+			)
+
+			local props = getPipeRenderingProps obj
+			local detectedSides = props[2]
+			local detectedDiam = props[1]
+
+			labelPrefix + " (" + obj.name + "): Dia " + (formattedPrint detectedDiam format:".3f") + " | " + (detectedSides as string) + " sides"
+		)
+
+		/*
+		 * inspectSelectedCylindersInfo
+		 *   Formats live diameter and side-count info at the bottom of the rollout
+		 *   when two objects are selected.
+		 */
+		fn inspectSelectedCylindersInfo =
+		(
+			local sel = selection as array
+			if sel.count == 2 then
+			(
+				local lineA = inspectSingleCylinderSummary sel[1] "Obj 1"
+				local lineB = inspectSingleCylinderSummary sel[2] "Obj 2"
+				return (lineA + "\n" + lineB)
+			)
+			else if sel.count == 1 then
+			(
+				return ((inspectSingleCylinderSummary sel[1] "Obj 1") + "\nSelect a 2nd object to compare both.")
+			)
+			else
+			(
+				return "Select two objects to inspect diameter & facets."
+			)
+		)
+
+		/*
+		 * updateCylinderInfoDisplay
+		 *   Refreshes `lblCylInfo` live from the current viewport selection.
+		 */
+		fn updateCylinderInfoDisplay =
+		(
+			try
+			(
+				if rlOpenCylAutoMatch.open then
+				(
+					rlOpenCylAutoMatch.lblCylInfo.text = inspectSelectedCylindersInfo()
+				)
+			)
+			catch()
+		)
 
 		/*
 		 * makeOpenCyl rad hgt sides xform
@@ -759,6 +823,7 @@
 			if sel.count == 0 then
 			(
 				lblMsg.text = "Nothing selected."
+				updateCylinderInfoDisplay()
 				return()
 			)
 
@@ -777,6 +842,7 @@
 				if made.count > 0 do select made
 			)
 			lblMsg.text = "Created " + (made.count as string) + " object(s)."
+			updateCylinderInfoDisplay()
 			redrawViews()
 		)
 
@@ -791,6 +857,7 @@
 			if sel.count == 0 then
 			(
 				lblMsg.text = "Nothing selected to separate."
+				updateCylinderInfoDisplay()
 				return()
 			)
 
@@ -805,7 +872,13 @@
 				if allParts.count > 0 do select allParts
 			)
 			lblMsg.text = "Separated into " + (allParts.count as string) + " object(s)."
+			updateCylinderInfoDisplay()
 			redrawViews()
+		)
+
+		on rlOpenCylAutoMatch close do
+		(
+			try (callbacks.removeScripts id:#cylCurveLiveSelectionCB) catch()
 		)
 	)
 
@@ -1011,14 +1084,22 @@
 	)
 
 	-- =========================================================================
-	-- STEP 8: SINGLE COMBINED DIALOG UI WITH SUB-ROLLOUTS
+	-- STEP 8: SINGLE COMBINED DIALOG UI WITH SUB-ROLLOUTS & LIVE CALLBACK
 	-- =========================================================================
-	rollout mainDialogUI "Cylinder & Curve Tools" width:292 height:700
+	rollout mainDialogUI "Cylinder & Curve Tools" width:292 height:760
 	(
-		subRollout subMain "Tools" width:276 height:680
+		subRollout subMain "Tools" width:276 height:740
+
+		on mainDialogUI close do
+		(
+			try (callbacks.removeScripts id:#cylCurveLiveSelectionCB) catch()
+		)
 	)
 
 	createDialog mainDialogUI
 	addSubRollout mainDialogUI.subMain rlOpenCylAutoMatch
 	addSubRollout mainDialogUI.subMain cylCurveDialog
+
+	callbacks.addScript #selectionSetChanged "if rlOpenCylAutoMatch != undefined do rlOpenCylAutoMatch.updateCylinderInfoDisplay()" id:#cylCurveLiveSelectionCB
+	rlOpenCylAutoMatch.updateCylinderInfoDisplay()
 )
