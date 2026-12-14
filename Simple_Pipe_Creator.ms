@@ -68,6 +68,14 @@
 
 	fn getEndLoopCenters obj =
 	(
+		if (classOf obj == Cylinder) then
+		(
+			local h = obj.height
+			local pStart = in coordsys obj [0, 0, 0]
+			local pEnd   = in coordsys obj [0, 0, h]
+			return #(pStart, pEnd)
+		)
+
 		local verts = getWorldVerts obj
 		if verts.count < 2 then return undefined
 
@@ -512,12 +520,13 @@
 	-- =========================================================================
 	-- STEP 6: OPEN CYLINDER AUTO MATCH ROLLOUT
 	-- =========================================================================
-	rollout rlOpenCylAutoMatch "Open Cyl Match" width:260 height:165
+	rollout rlOpenCylAutoMatch "Open Cyl Match" width:260 height:205
 	(
 		spinner spnSides "Sides:" range:[3,128,24] type:#integer scale:4
 		spinner spnScale "Scale:" range:[0.1,5.0,1.0] type:#float scale:0.05
 		checkbox chkKeep "Keep Original" checked:true
 		button btnCreate "Create Open Cylinders" width:230 height:32
+		button btnSeparate "Separate Objects" width:230 height:28
 		label lblMsg "Select object(s) and click Create."
 
 		fn makeOpenCyl rad hgt sides xform =
@@ -604,6 +613,48 @@
 			makeOpenCyl rad hgt sides xf
 		)
 
+		fn separateMeshElements obj =
+		(
+			if not isValidNode obj or not (canConvertTo obj PolyMeshGeometry) do return #()
+			if classOf obj != Editable_Poly do convertToPoly obj
+
+			local totalFaces = polyOp.getNumFaces obj
+			if totalFaces < 1 do return #()
+
+			local visited = #{}
+			local elements = #()
+
+			for f = 1 to totalFaces where not visited[f] do
+			(
+				local elemFaces = polyOp.getElementsUsingFace obj f
+				visited += elemFaces
+				append elements elemFaces
+			)
+
+			if elements.count <= 1 do return #(obj)
+
+			local baseName = obj.name
+			local created = #()
+
+			for i = 1 to (elements.count - 1) do
+			(
+				local newName = uniqueName (baseName + "_Part_")
+				if polyOp.detachFaces obj elements[i] delete:true asNode:true name:newName then
+				(
+					local detachedNode = getNodeByName newName
+					if isValidNode detachedNode do append created detachedNode
+				)
+			)
+
+			if isValidNode obj do
+			(
+				obj.name = uniqueName (baseName + "_Part_")
+				append created obj
+			)
+
+			created
+		)
+
 		on btnCreate pressed do
 		(
 			local sel = selection as array
@@ -628,6 +679,29 @@
 				if made.count > 0 do select made
 			)
 			lblMsg.text = "Created " + (made.count as string) + " object(s)."
+			redrawViews()
+		)
+
+		on btnSeparate pressed do
+		(
+			local sel = selection as array
+			if sel.count == 0 then
+			(
+				lblMsg.text = "Nothing selected to separate."
+				return()
+			)
+
+			local allParts = #()
+			undo "Separate Objects" on
+			(
+				for o in sel where isValidNode o do
+				(
+					local parts = separateMeshElements o
+					for p in parts where isValidNode p do append allParts p
+				)
+				if allParts.count > 0 do select allParts
+			)
+			lblMsg.text = "Separated into " + (allParts.count as string) + " object(s)."
 			redrawViews()
 		)
 	)
