@@ -66,6 +66,80 @@
 		v
 	)
 
+	fn getEndLoopCenters obj =
+	(
+		local verts = getWorldVerts obj
+		if verts.count < 2 then return undefined
+
+		local loopVerts = #()
+		if (classOf obj == Editable_Poly) then
+		(
+			local openEdges = polyOp.getOpenEdges obj
+			if not openEdges.isEmpty then
+			(
+				local vBit = polyOp.getVertsUsingEdge obj openEdges
+				for vIdx in vBit do append loopVerts (polyOp.getVert obj vIdx)
+			)
+		)
+
+		local refPt = computeCentroid verts
+		local seedPt = verts[1]
+		local maxDist = 0.0
+		for p in verts do
+		(
+			local d = distance refPt p
+			if d > maxDist then
+			(
+				maxDist = d
+				seedPt = p
+			)
+		)
+		local roughAxis = if maxDist > 1e-6 then normalize (seedPt - refPt) else [0, 0, 1]
+
+		local samplePts = if loopVerts.count >= 4 then loopVerts else verts
+
+		local minProj = 1e30
+		local maxProj = -1e30
+		for p in samplePts do
+		(
+			local proj = dot (p - refPt) roughAxis
+			if proj < minProj then minProj = proj
+			if proj > maxProj then maxProj = proj
+		)
+
+		local span = maxProj - minProj
+		if span <= 1e-6 then return undefined
+
+		local band = amax #(span * 0.08, 1e-4)
+		local sumA = [0, 0, 0], cntA = 0
+		local sumB = [0, 0, 0], cntB = 0
+
+		for p in samplePts do
+		(
+			local proj = dot (p - refPt) roughAxis
+			if (proj - minProj) <= band then ( sumA += p; cntA += 1 )
+			if (maxProj - proj) <= band then ( sumB += p; cntB += 1 )
+		)
+
+		if cntA == 0 or cntB == 0 then return undefined
+
+		local centerA = sumA / (cntA as float)
+		local centerB = sumB / (cntB as float)
+
+		if (distance centerA centerB) <= 1e-6 then return undefined
+		#(centerA, centerB)
+	)
+
+	fn makeAxisAlignedMatrix center axisVec =
+	(
+		local zDir = normalize axisVec
+		local refDir = if (abs (dot zDir [0, 0, 1])) < 0.95 then [0, 0, 1] else [1, 0, 0]
+		local xDir = normalize (cross refDir zDir)
+		local yDir = normalize (cross zDir xDir)
+
+		matrix3 xDir yDir zDir center
+	)
+
 	fn getCylinderEdgeLoopEnds obj =
 	(
 		if (classOf obj == Cylinder) then
@@ -492,35 +566,41 @@
 		fn matchObject obj sides mult =
 		(
 			if not isValidNode obj or not (canConvertTo obj TriMeshGeometry) do return undefined
-			local tmsh = snapshotAsMesh obj
-			if tmsh.numVerts < 3 do (delete tmsh; return undefined)
 
-			local invTM = inverse obj.transform
-			local bbMin = [1e30, 1e30, 1e30]
-			local bbMax = [-1e30, -1e30, -1e30]
+			local endCenters = getEndLoopCenters obj
+			if endCenters == undefined then return undefined
 
-			for v = 1 to tmsh.numVerts do
+			local pStart = endCenters[1]
+			local pEnd   = endCenters[2]
+			local axisVec = pEnd - pStart
+			local rawLen = length axisVec
+			if rawLen <= 1e-6 then return undefined
+
+			local axisDir = axisVec / rawLen
+			local midPt = 0.5 * (pStart + pEnd)
+			local hgt = (amax 0.001 rawLen) * mult
+
+			local verts = getWorldVerts obj
+			local sumR = 0.0
+			local cntR = 0
+
+			for p in verts do
 			(
-				local lp = (getVert tmsh v) * invTM
-				if lp.x < bbMin.x do bbMin.x = lp.x
-				if lp.y < bbMin.y do bbMin.y = lp.y
-				if lp.z < bbMin.z do bbMin.z = lp.z
-				if lp.x > bbMax.x do bbMax.x = lp.x
-				if lp.y > bbMax.y do bbMax.y = lp.y
-				if lp.z > bbMax.z do bbMax.z = lp.z
+				local d = p - pStart
+				local proj = dot d axisDir
+				local radialVec = d - axisDir * proj
+				local rLen = length radialVec
+				if rLen > 1e-6 then
+				(
+					sumR += rLen
+					cntR += 1
+				)
 			)
-			delete tmsh
 
-			local sz = bbMax - bbMin
-			local localCenter = 0.5 * (bbMin + bbMax)
-			local worldCenter = localCenter * obj.transform
+			local avgRad = if cntR > 0 then (sumR / (cntR as float)) else 0.1
+			local rad = (amax 0.001 avgRad) * mult
 
-			local rad = (amax 0.001 (0.5 * (amax sz.x sz.y))) * mult
-			local hgt = (amax 0.001 sz.z) * mult
-
-			local xf = (obj.transform.rotation as matrix3)
-			xf.pos = worldCenter
-
+			local xf = makeAxisAlignedMatrix midPt axisDir
 			makeOpenCyl rad hgt sides xf
 		)
 
